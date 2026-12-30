@@ -1,0 +1,67 @@
+---
+# 00-prepare-nodes.yml
+# Run:  make prepare
+#
+# - Sets the hostname of each VM to its inventory name (kube-master-1, kube-master-2, ...)
+# - Writes every node (name + IP) into /etc/hosts on every node
+# - Optionally maps the Rancher hostname to the first master IP
+
+- name: Prepare nodes (hostname + /etc/hosts)
+  hosts: all
+  become: true
+
+  vars_prompt:
+    - name: rancher_hostname_input
+      prompt: "Rancher hostname to add to /etc/hosts (e.g. rancher.example.com, leave empty to skip)"
+      private: false
+      default: ""
+
+  vars:
+    first_master: "{{ groups['rancher_master'][0] }}"
+    # IPs are read from the nodes themselves (DHCP-friendly), no need to put them in the inventory
+    first_master_ip: "{{ hostvars[first_master].ansible_default_ipv4.address | default(hostvars[first_master].ansible_host | default(first_master)) }}"
+
+  tasks:
+    - name: Set the hostname to the inventory name
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Check if cloud-init is present
+      ansible.builtin.stat:
+        path: /etc/cloud/cloud.cfg.d
+      register: cloud_init_dir
+
+    - name: Keep the hostname on cloud-init VMs
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg
+        content: "preserve_hostname: true\n"
+        mode: "0644"
+      when: cloud_init_dir.stat.exists
+
+    - name: Point 127.0.1.1 to this node's hostname
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s'
+        line: "127.0.1.1 {{ inventory_hostname }}"
+        state: present
+
+    - name: Add all cluster nodes to /etc/hosts
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE RANCHER CLUSTER NODES"
+        block: |
+          {% for h in groups['all'] %}
+          {{ hostvars[h].ansible_default_ipv4.address | default(hostvars[h].ansible_host | default(h)) }} {{ h }}
+          {% endfor %}
+          {% if rancher_hostname_input | length > 0 %}
+          {{ first_master_ip }} {{ rancher_hostname_input }}
+          {% endif %}
+
+    - name: Show the result
+      ansible.builtin.command: hostname
+      register: hn
+      changed_when: false
+
+    - name: Print hostname
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} -> hostname is now {{ hn.stdout }}"

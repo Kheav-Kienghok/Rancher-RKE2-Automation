@@ -1,0 +1,212 @@
+---
+# 02-rancher-master-join.yml
+# Joins additional RKE2 server (master) nodes to the first master built by 01-rancher-master.yml
+# Run:  make join
+#
+# inventory/hosts.ini example:
+#   [rancher_master]
+#   kube-master-1 ansible_host=10.0.0.10   (ansible_host can be an IP or a DNS name)
+#
+#   [rancher_master_join]
+#   kube-master-2 ansible_host=10.0.0.11
+#   kube-master-3 ansible_host=10.0.0.12
+
+# ----------------------------------------------------------------------
+# Play 1: ask for the inputs (run once, on the control machine)
+# ----------------------------------------------------------------------
+- name: Ask for RKE2 version and first master IP
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_prompt:
+    - name: rke2_version_input
+      prompt: "RKE2 version (e.g. v1.30.4+rke2r1, must match the first master; leave empty for latest stable)"
+      private: false
+      default: ""
+
+    - name: first_master_ip_input
+      prompt: "IP of the first master (leave empty to detect it automatically from the node)"
+      private: false
+      default: ""
+
+  tasks:
+    - name: Store inputs as facts for the next plays
+      ansible.builtin.set_fact:
+        rke2_version: "{{ rke2_version_input }}"
+        first_master_ip_override: "{{ first_master_ip_input }}"
+
+# ----------------------------------------------------------------------
+# Play 2: get the join token from the first master (must already be done)
+# ----------------------------------------------------------------------
+- name: Get join token from the first master
+  hosts: rancher_master[0]
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Work out the first master IP (typed value, or detected from the node)
+      ansible.builtin.set_fact:
+        first_master_ip: >-
+          {{ hostvars['localhost'].first_master_ip_override
+             if hostvars['localhost'].first_master_ip_override | length > 0
+             else ansible_default_ipv4.address }}
+      delegate_to: localhost
+      delegate_facts: true
+
+    - name: Make sure rke2-server is running on the first master
+      ansible.builtin.systemd:
+        name: rke2-server.service
+        state: started
+
+    - name: Wait for the node-token file
+      ansible.builtin.wait_for:
+        path: /var/lib/rancher/rke2/server/node-token
+        timeout: 300
+
+    - name: Read the node token
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/rke2/server/node-token
+      register: node_token_raw
+      no_log: true
+
+    - name: Wait for the supervisor port 9345 on the first master
+      ansible.builtin.wait_for:
+        host: "{{ hostvars['localhost'].first_master_ip }}"
+        port: 9345
+        timeout: 300
+      delegate_to: localhost
+      become: false
+
+    - name: Store the token for the next play
+      ansible.builtin.set_fact:
+        join_token: "{{ node_token_raw.content | b64decode | trim }}"
+      delegate_to: localhost
+      delegate_facts: true
+      no_log: true
+
+# ----------------------------------------------------------------------
+# Play 3: install RKE2 on the joining masters (one at a time for etcd)
+# ----------------------------------------------------------------------
+- name: Join additional RKE2 masters
+  hosts: rancher_master_join
+  become: true
+  serial: 1
+
+  vars:
+    kube_user: "{{ ansible_user | default('ubuntu') }}"
+    kube_home: "/home/{{ kube_user }}"
+    kubeconfig_rke2: /etc/rancher/rke2/rke2.yaml
+    first_master_ip: "{{ hostvars['localhost'].first_master_ip }}"
+    rke2_version: "{{ hostvars['localhost'].rke2_version }}"
+    join_token: "{{ hostvars['localhost'].join_token }}"
+
+  tasks:
+    - name: Download RKE2 install script
+      ansible.builtin.get_url:
+        url: https://get.rke2.io
+        dest: /tmp/rke2-install.sh
+        mode: "0755"
+
+    - name: Install RKE2 server
+      ansible.builtin.command: /tmp/rke2-install.sh
+      environment:
+        INSTALL_RKE2_VERSION: "{{ rke2_version }}"
+      args:
+        creates: /usr/local/bin/rke2
+
+    - name: Create RKE2 config directory
+      ansible.builtin.file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 config.yaml (join the first master)
+      ansible.builtin.copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0600"
+        content: |
+          server: https://{{ first_master_ip }}:9345
+          token: {{ join_token }}
+          tls-san:
+            - {{ first_master_ip }}
+            - {{ ansible_default_ipv4.address | default(ansible_host | default(inventory_hostname)) }}
+            - {{ inventory_hostname }}
+      no_log: true
+      notify: Restart rke2-server
+
+    - name: Enable and start rke2-server
+      ansible.builtin.systemd:
+        name: rke2-server.service
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for the kubeconfig to exist
+      ansible.builtin.wait_for:
+        path: "{{ kubeconfig_rke2 }}"
+        timeout: 900
+
+    - name: Create ~/.kube
+      ansible.builtin.file:
+        path: "{{ kube_home }}/.kube"
+        state: directory
+        owner: "{{ kube_user }}"
+        group: "{{ kube_user }}"
+        mode: "0700"
+
+    - name: Copy kubeconfig to user
+      ansible.builtin.copy:
+        src: "{{ kubeconfig_rke2 }}"
+        dest: "{{ kube_home }}/.kube/config"
+        remote_src: true
+        owner: "{{ kube_user }}"
+        group: "{{ kube_user }}"
+        mode: "0600"
+
+    - name: Add KUBECONFIG and RKE2 bin to PATH in .bashrc
+      ansible.builtin.blockinfile:
+        path: "{{ kube_home }}/.bashrc"
+        marker: "# {mark} ANSIBLE RKE2 ENV"
+        owner: "{{ kube_user }}"
+        create: true
+        block: |
+          export KUBECONFIG=$HOME/.kube/config
+          export PATH=/var/lib/rancher/rke2/bin:$PATH
+
+    - name: Wait until this node shows up as Ready
+      ansible.builtin.command: >
+        /var/lib/rancher/rke2/bin/kubectl get node {{ ansible_hostname | lower }} --no-headers
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+      register: node_state
+      until: node_state.rc == 0 and ' Ready' in node_state.stdout
+      retries: 60
+      delay: 10
+      changed_when: false
+
+  handlers:
+    - name: Restart rke2-server
+      ansible.builtin.systemd:
+        name: rke2-server.service
+        state: restarted
+
+# ----------------------------------------------------------------------
+# Play 4: show the cluster
+# ----------------------------------------------------------------------
+- name: Show cluster nodes
+  hosts: rancher_master[0]
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: kubectl get nodes
+      ansible.builtin.command: /var/lib/rancher/rke2/bin/kubectl get nodes -o wide
+      environment:
+        KUBECONFIG: /etc/rancher/rke2/rke2.yaml
+      register: all_nodes
+      changed_when: false
+
+    - name: Print nodes
+      ansible.builtin.debug:
+        msg: "{{ all_nodes.stdout_lines }}"

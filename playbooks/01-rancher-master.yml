@@ -1,0 +1,231 @@
+---
+# 01-rancher-master.yml
+# Run:  make master
+#
+# inventory/hosts.ini example:
+#   [rancher_master]
+#   kube-master-1 ansible_host=10.0.0.10   (ansible_host can be an IP or a DNS name)
+
+- name: Rancher master node (kubectl + RKE2 + Helm + Rancher)
+  hosts: rancher_master
+  become: true
+
+  vars_prompt:
+    - name: rancher_version
+      prompt: "Rancher version to install (chart version, e.g. 2.9.3)"
+      private: false
+
+    - name: rancher_hostname
+      prompt: "Rancher hostname (e.g. rancher.example.com)"
+      private: false
+
+    - name: rke2_token
+      prompt: "RKE2 shared secret token"
+      private: true
+
+    - name: rancher_bootstrap_password
+      prompt: "Rancher bootstrap (admin) password"
+      private: true
+
+  vars:
+    kube_user: "{{ ansible_user | default('ubuntu') }}"
+    kube_home: "/home/{{ kube_user }}"
+    rke2_tls_sans:
+      - "{{ rancher_hostname }}"
+      - "{{ ansible_default_ipv4.address | default(ansible_host | default(inventory_hostname)) }}"
+      - "{{ inventory_hostname }}"
+    cert_manager_version: "v1.15.3"
+    kubeconfig_rke2: /etc/rancher/rke2/rke2.yaml
+
+  tasks:
+    # ------------------------------------------------------------------
+    # kubectl
+    # ------------------------------------------------------------------
+    - name: Get latest stable kubectl version
+      ansible.builtin.uri:
+        url: https://dl.k8s.io/release/stable.txt
+        return_content: true
+      register: kubectl_stable
+      changed_when: false
+
+    - name: Download kubectl and verify sha256 checksum
+      ansible.builtin.get_url:
+        url: "https://dl.k8s.io/release/{{ kubectl_stable.content | trim }}/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        checksum: "sha256:https://dl.k8s.io/release/{{ kubectl_stable.content | trim }}/bin/linux/amd64/kubectl.sha256"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Check kubectl client version
+      ansible.builtin.command: kubectl version --client
+      register: kubectl_ver
+      changed_when: false
+
+    - name: Show kubectl version
+      ansible.builtin.debug:
+        msg: "{{ kubectl_ver.stdout_lines }}"
+
+    # ------------------------------------------------------------------
+    # RKE2 server
+    # ------------------------------------------------------------------
+    - name: Create RKE2 config directory
+      ansible.builtin.file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 config.yaml
+      ansible.builtin.copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0600"
+        content: |
+          token: {{ rke2_token }}
+          tls-san:
+          {% for san in rke2_tls_sans %}
+            - {{ san }}
+          {% endfor %}
+      notify: Restart rke2-server
+
+    - name: Download RKE2 install script
+      ansible.builtin.get_url:
+        url: https://get.rke2.io
+        dest: /tmp/rke2-install.sh
+        mode: "0755"
+
+    - name: Install RKE2 server
+      ansible.builtin.command: /tmp/rke2-install.sh
+      args:
+        creates: /usr/local/bin/rke2
+
+    - name: Enable and start rke2-server
+      ansible.builtin.systemd:
+        name: rke2-server.service
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for RKE2 kubeconfig to exist
+      ansible.builtin.wait_for:
+        path: "{{ kubeconfig_rke2 }}"
+        timeout: 600
+
+    # ------------------------------------------------------------------
+    # kubeconfig for the login user
+    # ------------------------------------------------------------------
+    - name: Create ~/.kube
+      ansible.builtin.file:
+        path: "{{ kube_home }}/.kube"
+        state: directory
+        owner: "{{ kube_user }}"
+        group: "{{ kube_user }}"
+        mode: "0700"
+
+    - name: Copy kubeconfig to user
+      ansible.builtin.copy:
+        src: "{{ kubeconfig_rke2 }}"
+        dest: "{{ kube_home }}/.kube/config"
+        remote_src: true
+        owner: "{{ kube_user }}"
+        group: "{{ kube_user }}"
+        mode: "0600"
+
+    - name: Add KUBECONFIG and RKE2 bin to PATH in .bashrc
+      ansible.builtin.blockinfile:
+        path: "{{ kube_home }}/.bashrc"
+        marker: "# {mark} ANSIBLE RKE2 ENV"
+        owner: "{{ kube_user }}"
+        create: true
+        block: |
+          export KUBECONFIG=$HOME/.kube/config
+          export PATH=/var/lib/rancher/rke2/bin:$PATH
+
+    - name: Wait until the node is Ready
+      ansible.builtin.command: kubectl get nodes --no-headers
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+      register: nodes
+      until: nodes.rc == 0 and ' Ready' in nodes.stdout
+      retries: 60
+      delay: 10
+      changed_when: false
+
+    # ------------------------------------------------------------------
+    # Helm
+    # ------------------------------------------------------------------
+    - name: Download Helm 3 install script
+      ansible.builtin.get_url:
+        url: https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+        dest: /tmp/get-helm-3.sh
+        mode: "0755"
+
+    - name: Install Helm
+      ansible.builtin.command: /tmp/get-helm-3.sh
+      args:
+        creates: /usr/local/bin/helm
+
+    - name: Check Helm version
+      ansible.builtin.command: helm version --short
+      register: helm_ver
+      changed_when: false
+
+    - name: Show Helm version
+      ansible.builtin.debug:
+        msg: "{{ helm_ver.stdout }}"
+
+    # ------------------------------------------------------------------
+    # cert-manager + Rancher
+    # ------------------------------------------------------------------
+    - name: Add Helm repositories
+      ansible.builtin.command: "helm repo add {{ item.name }} {{ item.url }} --force-update"
+      loop:
+        - { name: rancher-stable, url: "https://releases.rancher.com/server-charts/stable" }
+        - { name: jetstack, url: "https://charts.jetstack.io" }
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+      changed_when: false
+
+    - name: Update Helm repositories
+      ansible.builtin.command: helm repo update
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+      changed_when: false
+
+    - name: Install cert-manager
+      ansible.builtin.command: >
+        helm upgrade --install cert-manager jetstack/cert-manager
+        --namespace cert-manager --create-namespace
+        --version {{ cert_manager_version }}
+        --set crds.enabled=true
+        --wait --timeout 10m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+
+    - name: Install Rancher {{ rancher_version }}
+      ansible.builtin.command: >
+        helm upgrade --install rancher rancher-stable/rancher
+        --namespace cattle-system --create-namespace
+        --version {{ rancher_version }}
+        --set hostname={{ rancher_hostname }}
+        --set bootstrapPassword={{ rancher_bootstrap_password }}
+        --set replicas=1
+        --wait --timeout 15m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+      no_log: true
+
+    - name: Wait for Rancher deployment rollout
+      ansible.builtin.command: kubectl -n cattle-system rollout status deploy/rancher --timeout=600s
+      environment:
+        KUBECONFIG: "{{ kubeconfig_rke2 }}"
+      changed_when: false
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "Rancher {{ rancher_version }} is up: https://{{ rancher_hostname }}"
+
+  handlers:
+    - name: Restart rke2-server
+      ansible.builtin.systemd:
+        name: rke2-server.service
+        state: restarted
